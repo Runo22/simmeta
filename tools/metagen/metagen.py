@@ -21,6 +21,26 @@ Design notes
   exact declaration; this script merely reads ANNOTATE_ATTR nodes from the
   AST. This is the most robust extraction strategy available with libclang.
 
+* Headers author metadata in SimMeta's *domain* vocabulary (DisplayName,
+  Units, Min, FilePath, ...). This generator maps that to whatever a consumer
+  expects. For the RTTR/Qt property editor (`rpe`) it emits the editor's
+  `rpe.*` metadata keys. The mapping is table-driven (KEY_MAP / EDITOR_*),
+  so adding an editor type or key is a one-line change here — the headers
+  stay editor-agnostic.
+
+* Member shapes RTTR does not reflect on its own are handled with the
+  editor's one-line bridges (see rpe/core/{Optional,Flags,Pair}Support.h):
+  std::optional<T> -> RPE_REGISTER_OPTIONAL(T), a bitmask (Flags) enum ->
+  RPE_REGISTER_FLAGS(E), std::pair<A,B> -> rpe::registerPair<A,B>().
+  std::map / std::unordered_map need nothing — RTTR reflects them as
+  associative containers. Emitting the bridges is gated by --rpe-support
+  (on by default); with it off SimMeta stays standalone.
+
+* Types you cannot annotate in place (third-party / generated headers) are
+  registered out-of-line with SIMMETA_REGISTER(Type, Component(...),
+  Member(...)). The generator resolves the type from the parsed AST, so
+  member types and layout stay correct without touching the header.
+
 * Compile flags (include paths, defines, language standard) are taken from
   compile_commands.json via an "anchor" source file belonging to the same
   build target, so nothing is ever hard-coded or duplicated.
@@ -58,10 +78,61 @@ FLECS_PRIMITIVES = {
 }
 
 STD_ARRAY_RE = re.compile(r"^std::array<(.+),\s*(\d+)\s*>$")
+STD_OPTIONAL_RE = re.compile(r"^std::optional<(.+)>$")
+STD_PAIR_RE = re.compile(r"^std::pair<(.+)>$")
+MAP_PREFIXES = (
+    "std::map<", "std::unordered_map<", "std::multimap<",
+    "std::unordered_multimap<",
+)
 DYNAMIC_CONTAINER_PREFIXES = (
     "std::vector<", "std::basic_string<", "std::deque<", "std::list<",
-    "std::map<", "std::unordered_map<", "std::set<", "std::unordered_set<",
+    "std::set<", "std::unordered_set<",
 )
+
+# ---------------------------------------------------------------------------
+# SimMeta domain vocabulary -> property editor (`rpe`) metadata keys.
+#
+# The single extension point: to support a new editor key add a row to KEY_MAP;
+# a new editor *type* is a row in EDITOR_FLAG_MAP (bare flag form) and/or
+# EDITOR_VALUE_MAP (explicit `Editor = Tag` form). Nothing else changes.
+# ---------------------------------------------------------------------------
+KEY_MAP = {
+    "DisplayName": "rpe.label",
+    "Description": "rpe.tooltip",
+    "Tooltip":     "rpe.tooltip",
+    "Min":         "rpe.min",
+    "Max":         "rpe.max",
+    "Step":        "rpe.step",
+    "Decimals":    "rpe.decimals",
+    "Units":       "rpe.units",
+    "Category":    "rpe.category",
+    "ReadOnly":    "rpe.readOnly",
+    "Flags":       "rpe.flags",
+}
+
+# Bare editor flags (value True) -> rpe.editor value.
+EDITOR_FLAG_MAP = {
+    "FilePath":      "file",
+    "SaveFile":      "savefile",
+    "DirectoryPath": "dir",
+    "Color":         "color",
+    "Multiline":     "text",
+    "Slider":        "slider",
+}
+
+# `Editor = <Tag>` -> rpe.editor value (case-insensitive on the tag).
+EDITOR_VALUE_MAP = {
+    "file": "file", "filepath": "file",
+    "savefile": "savefile",
+    "dir": "dir", "directory": "dir", "directorypath": "dir",
+    "color": "color",
+    "text": "text", "multiline": "text",
+    "slider": "slider",
+    "default": "default",
+}
+
+# Component-level directives consumed by the generator, never emitted.
+COMPONENT_DIRECTIVES = {"RegisterAll"}
 
 
 def log(msg: str) -> None:
@@ -114,6 +185,33 @@ def split_top_level(text: str) -> list[str]:
         else:
             buf.append(ch)
         i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def split_template_args(text: str) -> list[str]:
+    """Split a template argument list on top-level commas (tracks <>, (), []).
+
+    `text` is the inside of the outermost <...>, e.g. for
+    `std::pair<int, std::map<int,int>>` pass `int, std::map<int,int>`.
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "<([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ">)]}":
+            depth -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
     tail = "".join(buf).strip()
     if tail:
         parts.append(tail)
@@ -202,9 +300,11 @@ class PropertyModel:
     owner: str                      # fully qualified owner type
     declared_type: str              # as written in source
     canonical_type: str             # canonical spelling
-    shape: str                      # 'scalar' | 'array' | 'dynamic'
+    shape: str                      # scalar|array|optional|pair|map|dynamic
     element_type: str = ""          # canonical element type for arrays
     element_count: int = 1
+    optional_inner: str = ""        # inner type for std::optional<T>
+    pair_types: tuple = ()          # (A, B) for std::pair<A,B>
     metadata: dict = field(default_factory=dict)
 
 
@@ -213,6 +313,7 @@ class StructModel:
     qualified_name: str
     metadata: dict = field(default_factory=dict)
     properties: list = field(default_factory=list)
+    external: bool = False          # registered out-of-line (header untouched)
 
 
 @dataclass
@@ -238,12 +339,27 @@ class UnitModel:
     unit_name: str
     # (kind, model) in dependency order: nested types precede their owners.
     types: list = field(default_factory=list)
+    # Editor-support registrations gathered while collecting properties.
+    optionals: set = field(default_factory=set)    # inner types
+    pairs: list = field(default_factory=list)       # (A, B) tuples, ordered/unique
+    flag_enums: list = field(default_factory=list)  # enum type spellings, unique
 
     def struct_names(self) -> set:
         return {m.qualified_name for k, m in self.types if k == "struct"}
 
     def enum_names(self) -> set:
         return {m.qualified_name for k, m in self.types if k == "enum"}
+
+    def note_optional(self, inner: str) -> None:
+        self.optionals.add(inner)
+
+    def note_pair(self, a: str, b: str) -> None:
+        if (a, b) not in self.pairs:
+            self.pairs.append((a, b))
+
+    def note_flag_enum(self, enum_type: str) -> None:
+        if enum_type not in self.flag_enums:
+            self.flag_enums.append(enum_type)
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +375,6 @@ _SKIP_ALONE = {"-c", "-MD", "-MMD", "-MP", "-M", "-MM", "--"}
 def sanitize_compile_args(arguments: list[str], source_file: str) -> list[str]:
     source_abs = os.path.abspath(source_file)
     args: list[str] = []
-    it = iter(range(1, len(arguments)))  # skip argv[0] (the compiler)
     skip_next = False
     for idx in range(1, len(arguments)):
         if skip_next:
@@ -367,20 +482,89 @@ def qualified_name(cursor) -> str:
     return "::".join(reversed(parts))
 
 
-def classify_field(cursor) -> tuple[str, str, int]:
-    """Return (shape, element_type, element_count) for a field."""
+def classify_field(cursor) -> dict:
+    """Return a shape descriptor {shape, element_type, element_count,
+    optional_inner, pair_types} for a field."""
     canonical = cursor.type.get_canonical()
     if canonical.kind == cx.TypeKind.CONSTANTARRAY:
-        return ("array",
-                canonical.element_type.get_canonical().spelling,
-                canonical.element_count)
+        return {"shape": "array",
+                "element_type": canonical.element_type.get_canonical().spelling,
+                "element_count": canonical.element_count}
     spelling = canonical.spelling
+
     m = STD_ARRAY_RE.match(spelling)
     if m:
-        return "array", m.group(1).strip(), int(m.group(2))
+        return {"shape": "array", "element_type": m.group(1).strip(),
+                "element_count": int(m.group(2))}
+
+    mo = STD_OPTIONAL_RE.match(spelling)
+    if mo:
+        return {"shape": "optional", "optional_inner": mo.group(1).strip()}
+
+    mp = STD_PAIR_RE.match(spelling)
+    if mp:
+        args = split_template_args(mp.group(1))
+        if len(args) == 2:
+            return {"shape": "pair", "pair_types": (args[0], args[1])}
+
+    if spelling.startswith(MAP_PREFIXES):
+        return {"shape": "map"}
     if spelling.startswith(DYNAMIC_CONTAINER_PREFIXES):
-        return "dynamic", "", 0
-    return "scalar", spelling, 1
+        return {"shape": "dynamic"}
+    return {"shape": "scalar", "element_type": spelling}
+
+
+def extract_pair_arg(spelling: str) -> tuple[str, str] | None:
+    """Find the first std::pair<A,B> inside `spelling` (e.g. a container's
+    element type) and return (A, B)."""
+    idx = spelling.find("std::pair<")
+    if idx < 0:
+        return None
+    inner_start = idx + len("std::pair<")
+    depth = 1
+    i = inner_start
+    while i < len(spelling) and depth > 0:
+        if spelling[i] == "<":
+            depth += 1
+        elif spelling[i] == ">":
+            depth -= 1
+        i += 1
+    inner = spelling[inner_start:i - 1]
+    args = split_template_args(inner)
+    return (args[0], args[1]) if len(args) == 2 else None
+
+
+def note_special_shapes(prop: PropertyModel, unit: UnitModel,
+                        enum_names: set) -> None:
+    """Record optional/pair/flags registrations implied by a property."""
+    if prop.shape == "optional" and prop.optional_inner:
+        unit.note_optional(prop.optional_inner)
+    if prop.shape == "pair" and prop.pair_types:
+        unit.note_pair(*prop.pair_types)
+    elif prop.shape in ("array", "dynamic"):
+        pr = extract_pair_arg(prop.canonical_type)
+        if pr:
+            unit.note_pair(*pr)
+    # A `Flags` property whose type is an enum needs the flags bridge so the
+    # editor can build a combined value back from the checkboxes.
+    if prop.metadata.get("Flags") is True and prop.canonical_type in enum_names:
+        unit.note_flag_enum(prop.canonical_type)
+
+
+def build_property(field_cursor, owner_qname: str, metadata: dict) -> PropertyModel:
+    shape = classify_field(field_cursor)
+    return PropertyModel(
+        name=field_cursor.spelling,
+        owner=owner_qname,
+        declared_type=field_cursor.type.spelling,
+        canonical_type=field_cursor.type.get_canonical().spelling,
+        shape=shape["shape"],
+        element_type=shape.get("element_type", ""),
+        element_count=shape.get("element_count", 1),
+        optional_inner=shape.get("optional_inner", ""),
+        pair_types=shape.get("pair_types", ()),
+        metadata=metadata,
+    )
 
 
 def collect_enum(cursor, unit: UnitModel, payload: str) -> None:
@@ -402,35 +586,34 @@ def collect_enum(cursor, unit: UnitModel, payload: str) -> None:
 
 def collect_struct(cursor, unit: UnitModel, payload: str) -> None:
     qname = qualified_name(cursor)
+    meta = parse_payload(payload)
+    register_all = meta.get("RegisterAll") is True
 
     # Post-order: nested annotated types are collected (and later emitted)
     # before the struct that contains them.
     for child in cursor.get_children():
         visit_type_decl(child, unit)
 
-    model = StructModel(qualified_name=qname, metadata=parse_payload(payload))
+    model = StructModel(qualified_name=qname, metadata=meta)
+    enum_names = unit.enum_names()
     for child in cursor.get_children():
         if child.kind != cx.CursorKind.FIELD_DECL:
             continue
         ann = annotation_of(child)
-        if not ann or ann[0] != "property":
+        is_prop = bool(ann and ann[0] == "property")
+        if not is_prop and not register_all:
             continue
-        if child.access_specifier not in (cx.AccessSpecifier.PUBLIC,
-                                          cx.AccessSpecifier.INVALID):
-            log(f"warning: skipping non-public property "
-                f"{qname}::{child.spelling}")
+        is_public = child.access_specifier in (cx.AccessSpecifier.PUBLIC,
+                                               cx.AccessSpecifier.INVALID)
+        if not is_public:
+            if is_prop:
+                log(f"warning: skipping non-public property "
+                    f"{qname}::{child.spelling}")
             continue
-        shape, element_type, count = classify_field(child)
-        model.properties.append(PropertyModel(
-            name=child.spelling,
-            owner=qname,
-            declared_type=child.type.spelling,
-            canonical_type=child.type.get_canonical().spelling,
-            shape=shape,
-            element_type=element_type,
-            element_count=count,
-            metadata=parse_payload(ann[1]),
-        ))
+        prop_meta = parse_payload(ann[1]) if is_prop else {}
+        prop = build_property(child, qname, prop_meta)
+        note_special_shapes(prop, unit, enum_names)
+        model.properties.append(prop)
     unit.types.append(("struct", model))
 
 
@@ -454,8 +637,93 @@ def visit_type_decl(cursor, unit: UnitModel) -> None:
             collect_enum(cursor, unit, ann[1])
 
 
+# ---------------------------------------------------------------------------
+# Out-of-line (non-intrusive) registration: SIMMETA_REGISTER(...)
+# ---------------------------------------------------------------------------
+
+def build_type_index(tu) -> dict:
+    """Map every struct/class definition's qualified name to its cursor,
+    across the whole translation unit (not just the target header) so
+    out-of-line registration can resolve types defined elsewhere."""
+    index: dict = {}
+
+    def walk(cursor) -> None:
+        for child in cursor.get_children():
+            if child.kind in (cx.CursorKind.STRUCT_DECL,
+                              cx.CursorKind.CLASS_DECL) and child.is_definition():
+                index.setdefault(qualified_name(child), child)
+            if child.kind in (cx.CursorKind.NAMESPACE,
+                              cx.CursorKind.STRUCT_DECL,
+                              cx.CursorKind.CLASS_DECL,
+                              cx.CursorKind.TRANSLATION_UNIT):
+                walk(child)
+
+    walk(tu.cursor)
+    return index
+
+
+def parse_register_payload(payload: str) -> tuple[str, dict, dict]:
+    """Parse `Type, Component(...), Member(name, ...), ...` into
+    (type_name, component_metadata, {member_name: metadata})."""
+    parts = split_top_level(payload)
+    if not parts:
+        fail("SIMMETA_REGISTER: empty payload")
+    type_name = parts[0].strip()
+    component_meta: dict = {}
+    member_meta: dict = {}
+    call_re = re.compile(r"^(\w+)\s*\((.*)\)$", re.DOTALL)
+    for entry in parts[1:]:
+        m = call_re.match(entry)
+        if not m:
+            fail(f"SIMMETA_REGISTER({type_name}): expected Component(...) or "
+                 f"Member(...), got {entry!r}")
+        kind, inner = m.group(1), m.group(2)
+        if kind == "Component":
+            component_meta.update(parse_payload(inner))
+        elif kind == "Member":
+            sub = split_top_level(inner)
+            if not sub:
+                fail(f"SIMMETA_REGISTER({type_name}): Member() needs a name")
+            name = sub[0].strip()
+            member_meta[name] = parse_payload(", ".join(sub[1:]))
+        else:
+            fail(f"SIMMETA_REGISTER({type_name}): unknown entry {kind!r}")
+    return type_name, component_meta, member_meta
+
+
+def collect_register(cursor, payload: str, unit: UnitModel,
+                     type_index: dict) -> None:
+    type_name, component_meta, member_meta = parse_register_payload(payload)
+    target = type_index.get(type_name)
+    if target is None:
+        fail(f"SIMMETA_REGISTER: type {type_name!r} not found in the "
+             "translation unit (is its header included where the macro is?)")
+    qname = qualified_name(target)
+    model = StructModel(qualified_name=qname, metadata=component_meta,
+                        external=True)
+    enum_names = unit.enum_names()
+    unknown = set(member_meta)
+    for child in target.get_children():
+        if child.kind != cx.CursorKind.FIELD_DECL:
+            continue
+        if child.access_specifier not in (cx.AccessSpecifier.PUBLIC,
+                                          cx.AccessSpecifier.INVALID):
+            continue
+        meta = member_meta.get(child.spelling, {})
+        unknown.discard(child.spelling)
+        prop = build_property(child, qname, meta)
+        note_special_shapes(prop, unit, enum_names)
+        model.properties.append(prop)
+    if unknown:
+        fail(f"SIMMETA_REGISTER({type_name}): Member(...) names not found: "
+             f"{', '.join(sorted(unknown))}")
+    # External types are standalone; register them first so any later type that
+    # embeds them is registered afterwards.
+    unit.types.insert(0, ("struct", model))
+
+
 def collect_unit(tu, header_path: str, header_include: str,
-                 unit_name: str) -> UnitModel:
+                 unit_name: str, type_index: dict) -> UnitModel:
     unit = UnitModel(header_path=header_path,
                      header_include=header_include,
                      unit_name=unit_name)
@@ -469,7 +737,10 @@ def collect_unit(tu, header_path: str, header_include: str,
         for child in cursor.get_children():
             if not in_target(child):
                 continue
-            if child.kind == cx.CursorKind.NAMESPACE:
+            ann = annotation_of(child)
+            if ann and ann[0] == "register":
+                collect_register(child, ann[1], unit, type_index)
+            elif child.kind == cx.CursorKind.NAMESPACE:
                 walk(child)
             else:
                 visit_type_decl(child, unit)
@@ -498,9 +769,33 @@ def cpp_literal(value) -> str:
     return cpp_string(str(value))
 
 
+def rttr_metadata_pairs(meta: dict) -> list[tuple[str, object]]:
+    """Map SimMeta domain metadata to the emitted (rpe.*) key/value pairs.
+
+    Editor-selector flags and `Editor = Tag` collapse to a single
+    `rpe.editor` value; component directives (RegisterAll) are dropped; every
+    other key is mapped through KEY_MAP or passed through verbatim.
+    """
+    pairs: list[tuple[str, object]] = []
+    editor_value = None
+    for k, v in meta.items():
+        if k in COMPONENT_DIRECTIVES:
+            continue
+        if k == "Editor":
+            editor_value = EDITOR_VALUE_MAP.get(str(v).lower(), str(v).lower())
+            continue
+        if k in EDITOR_FLAG_MAP and v is True:
+            editor_value = EDITOR_FLAG_MAP[k]
+            continue
+        pairs.append((KEY_MAP.get(k, k), v))
+    if editor_value is not None:
+        pairs.append(("rpe.editor", editor_value))
+    return pairs
+
+
 def metadata_calls(meta: dict) -> list[str]:
     return [f"rttr::metadata({cpp_string(k)}, {cpp_literal(v)})"
-            for k, v in meta.items()]
+            for k, v in rttr_metadata_pairs(meta)]
 
 
 def flecs_type_name(qualified: str) -> str:
@@ -512,7 +807,7 @@ def flecs_type_name(qualified: str) -> str:
 # RTTR emission
 # ---------------------------------------------------------------------------
 
-def emit_rttr(unit: UnitModel, out: list[str]) -> None:
+def emit_rttr(unit: UnitModel, rpe_support: bool, out: list[str]) -> None:
     out.append("RTTR_PLUGIN_REGISTRATION")
     out.append("{")
     out.append("    using rttr::registration;")
@@ -522,6 +817,7 @@ def emit_rttr(unit: UnitModel, out: list[str]) -> None:
             emit_rttr_enum(model, out)
         else:
             emit_rttr_struct(model, out)
+    emit_rttr_support(unit, rpe_support, out)
     out.append("}")
 
 
@@ -532,9 +828,10 @@ def emit_rttr_enum(model: EnumModel, out: list[str]) -> None:
     entries: list[str] = []
     for e in model.enumerators:
         entries.append(f"        rttr::value({cpp_string(e.name)}, {q}::{e.name})")
-    # RTTR has no per-enumerator metadata slot; enumerator metadata is
-    # flattened into the enumeration's metadata as "<Enumerator>.<Key>".
-    for k, v in model.metadata.items():
+    # RTTR has no per-enumerator metadata slot; the enum's own metadata is
+    # mapped to the editor keys, while enumerator metadata is flattened as
+    # "<Enumerator>.<Key>" (verbatim key, the form the editor reads back).
+    for k, v in rttr_metadata_pairs(model.metadata):
         entries.append(f"        rttr::metadata({cpp_string(k)}, {cpp_literal(v)})")
     for e in model.enumerators:
         for k, v in e.metadata.items():
@@ -548,7 +845,8 @@ def emit_rttr_enum(model: EnumModel, out: list[str]) -> None:
 
 def emit_rttr_struct(model: StructModel, out: list[str]) -> None:
     q = model.qualified_name
-    out.append(f"    registration::class_<{q}>({cpp_string(q)})")
+    tag = "  // out-of-line (SIMMETA_REGISTER)" if model.external else ""
+    out.append(f"    registration::class_<{q}>({cpp_string(q)}){tag}")
     class_meta = metadata_calls(model.metadata)
     if class_meta:
         out.append("    (")
@@ -572,13 +870,47 @@ def emit_rttr_struct(model: StructModel, out: list[str]) -> None:
     out.append("")
 
 
+def emit_rttr_support(unit: UnitModel, rpe_support: bool,
+                      out: list[str]) -> None:
+    """Register the member shapes RTTR does not reflect on its own."""
+    if not (unit.optionals or unit.pairs or unit.flag_enums):
+        return
+    out.append("    // --- Editor support for RTTR-invisible member shapes ---")
+    for a, b in unit.pairs:
+        if rpe_support:
+            out.append(f"    rpe::registerPair<{a}, {b}>();")
+        else:
+            # PairSupport.h documents that plain first/second registration is
+            # all the grid needs, so replicate it without depending on rpe.
+            name = f"std::pair<{a},{b}>"
+            out.append(f"    registration::class_<std::pair<{a}, {b}>>"
+                       f"({cpp_string(name)})")
+            out.append(f"        .property(\"first\", "
+                       f"&std::pair<{a}, {b}>::first)")
+            out.append(f"        .property(\"second\", "
+                       f"&std::pair<{a}, {b}>::second);")
+    if rpe_support:
+        for inner in sorted(unit.optionals):
+            out.append(f"    RPE_REGISTER_OPTIONAL({inner});")
+        for enum_type in unit.flag_enums:
+            out.append(f"    RPE_REGISTER_FLAGS({enum_type});")
+    else:
+        for inner in sorted(unit.optionals):
+            out.append(f"    // std::optional<{inner}>: read-only without "
+                       "rpe (build with --rpe-support to enable editing).")
+        for enum_type in unit.flag_enums:
+            out.append(f"    // flags enum {enum_type}: needs rpe FlagsBridge "
+                       "(build with --rpe-support) to edit combined values.")
+    out.append("")
+
+
 # ---------------------------------------------------------------------------
 # Flecs emission
 # ---------------------------------------------------------------------------
 
 def flecs_member_supported(prop: PropertyModel, unit: UnitModel) -> bool:
     known = unit.struct_names() | unit.enum_names() | FLECS_PRIMITIVES
-    if prop.shape == "dynamic":
+    if prop.shape in ("dynamic", "optional", "pair", "map"):
         return False
     if prop.shape == "array":
         return prop.element_type in known
@@ -622,6 +954,15 @@ def emit_flecs_enum(model: EnumModel, out: list[str]) -> None:
 def emit_flecs_struct(model: StructModel, unit: UnitModel,
                       out: list[str]) -> None:
     q = model.qualified_name
+    # Flecs mirrors the exact byte layout (member offsets, offsetof for
+    # arrays). A polymorphic type carries a vtable pointer that invalidates
+    # that mapping, so make it a compile error here rather than corruption at
+    # runtime. (Non-standard-layout-but-non-polymorphic types — e.g. anything
+    # holding a std::string/std::vector/std::map — mirror fine, so this is the
+    # precondition to assert, not std::is_standard_layout.)
+    out.append(f"    static_assert(!std::is_polymorphic_v<{q}>,")
+    out.append(f"        \"SimMeta: cannot mirror polymorphic type {q} into "
+               "Flecs (vtable breaks the byte layout)\");")
     out.append(f"    {{  // struct {q}")
     out.append(f"        auto comp = world.component<{q}>("
                f"{cpp_string(flecs_type_name(q))});")
@@ -630,9 +971,15 @@ def emit_flecs_struct(model: StructModel, unit: UnitModel,
     out.append("        } else {")
     for prop in model.properties:
         if not flecs_member_supported(prop, unit):
+            reason = {
+                "dynamic": "a dynamically sized container",
+                "optional": "a std::optional",
+                "pair": "a std::pair",
+                "map": "an associative container",
+            }.get(prop.shape, "an unsupported member type")
             out.append(f"            // '{prop.name}' "
-                       f"({prop.canonical_type}) has no Flecs struct-member "
-                       "mapping; it remains accessible through RTTR.")
+                       f"({prop.canonical_type}) is {reason}; no Flecs "
+                       "struct-member mapping — accessible through RTTR.")
             continue
         min_v = prop.metadata.get("Min")
         max_v = prop.metadata.get("Max")
@@ -660,7 +1007,7 @@ def emit_flecs_struct(model: StructModel, unit: UnitModel,
 # File emission
 # ---------------------------------------------------------------------------
 
-def emit_unit(unit: UnitModel) -> str:
+def emit_unit(unit: UnitModel, rpe_support: bool) -> str:
     out: list[str] = []
     out.append("// ============================================================")
     out.append("//  GENERATED FILE — DO NOT EDIT.")
@@ -674,8 +1021,16 @@ def emit_unit(unit: UnitModel) -> str:
     out.append("#include <flecs.h>")
     out.append("")
     out.append("#include <cstddef>")
+    out.append("#include <type_traits>")
+    if rpe_support:
+        if unit.optionals:
+            out.append("#include <rpe/core/OptionalSupport.h>")
+        if unit.flag_enums:
+            out.append("#include <rpe/core/FlagsSupport.h>")
+        if unit.pairs:
+            out.append("#include <rpe/core/PairSupport.h>")
     out.append("")
-    emit_rttr(unit, out)
+    emit_rttr(unit, rpe_support, out)
     out.append("")
     emit_flecs(unit, out)
     out.append("")
@@ -687,13 +1042,16 @@ def model_as_json(unit: UnitModel) -> str:
         if isinstance(obj, (StructModel, EnumModel, PropertyModel,
                             EnumeratorModel)):
             return {k: as_dict(v) for k, v in obj.__dict__.items()}
-        if isinstance(obj, list):
+        if isinstance(obj, (list, tuple)):
             return [as_dict(v) for v in obj]
         return obj
 
     return json.dumps({
         "header": unit.header_path,
         "unit": unit.unit_name,
+        "optionals": sorted(unit.optionals),
+        "pairs": [list(p) for p in unit.pairs],
+        "flag_enums": list(unit.flag_enums),
         "types": [{"kind": k, **as_dict(m)} for k, m in unit.types],
     }, indent=2)
 
@@ -734,6 +1092,14 @@ def main() -> int:
                         help="explicit libclang shared library path")
     parser.add_argument("--extra-arg", action="append", default=[],
                         help="additional compiler argument (repeatable)")
+    parser.add_argument("--rpe-support", dest="rpe_support",
+                        action="store_true", default=True,
+                        help="emit the property-editor (rpe) bridges for "
+                             "optional/flags/pair members (default)")
+    parser.add_argument("--no-rpe-support", dest="rpe_support",
+                        action="store_false",
+                        help="stay standalone: do not include or call any rpe "
+                             "bridge (optional/flags become read-only)")
     parser.add_argument("--permissive", action="store_true",
                         help="continue despite parse errors")
     args = parser.parse_args()
@@ -767,12 +1133,13 @@ def main() -> int:
 
     unit_name = args.unit_name or sanitize_unit_name(header)
     header_include = args.header_include or header
-    unit = collect_unit(tu, header, header_include, unit_name)
+    type_index = build_type_index(tu)
+    unit = collect_unit(tu, header, header_include, unit_name, type_index)
 
     if not unit.types:
         log(f"warning: no annotated types found in {header}")
 
-    text = emit_unit(unit)
+    text = emit_unit(unit, args.rpe_support)
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as fh:
         fh.write(text)

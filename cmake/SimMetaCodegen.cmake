@@ -35,6 +35,15 @@ get_filename_component(_SIMMETA_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(SIMMETA_GENERATOR_SCRIPT "${_SIMMETA_ROOT}/tools/metagen/metagen.py"
     CACHE FILEPATH "Path to the SimMeta generator script")
 
+# When ON, the generator emits the property-editor (rpe) bridges for member
+# shapes RTTR does not reflect on its own (std::optional, flags enums,
+# std::pair) — the generated code then #includes <rpe/core/*Support.h>, so the
+# consuming target must link the property editor's rpe::core. OFF keeps the
+# output self-contained (RTTR + Flecs only); optional/flags become read-only
+# and std::pair is registered by hand.
+option(SIMMETA_RPE_SUPPORT
+    "Emit property-editor (rpe) bridges in SimMeta-generated code" OFF)
+
 function(simmeta_attach_codegen)
     set(_options)
     set(_one_value TARGET ANCHOR INCLUDE_BASE)
@@ -65,6 +74,12 @@ function(simmeta_attach_codegen)
     set(_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/${ARG_TARGET}.simmeta")
     file(MAKE_DIRECTORY "${_gen_dir}")
 
+    if(SIMMETA_RPE_SUPPORT)
+        set(_rpe_arg --rpe-support)
+    else()
+        set(_rpe_arg --no-rpe-support)
+    endif()
+
     set(_generated_sources)
     foreach(_header IN LISTS ARG_HEADERS)
         get_filename_component(_header_abs "${_header}" ABSOLUTE)
@@ -86,6 +101,7 @@ function(simmeta_attach_codegen)
                     --anchor "${_anchor_abs}"
                     --output "${_out}"
                     ${_include_arg}
+                    ${_rpe_arg}
                     ${ARG_EXTRA_ARGS}
             DEPENDS "${_header_abs}" "${SIMMETA_GENERATOR_SCRIPT}"
             COMMENT "SimMeta: generating reflection for ${_header}"

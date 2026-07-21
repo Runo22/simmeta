@@ -15,7 +15,10 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sim::propulsion {
@@ -29,6 +32,16 @@ enum class SIM_ENUM(DisplayName = "Igniter Mode",
     Automatic SIM_ENUM_VALUE(DisplayName = "Automatic (FADEC)") = 1,
     Continuous SIM_ENUM_VALUE(DisplayName = "Continuous Relight",
                               Description = "Both exciters energized") = 5,
+};
+
+/// Bitmask enum: several failures can be active at once. Marking the property
+/// that holds it with the `Flags` metadata makes the editor show it decomposed
+/// ("Fan Stall | Over-temperature") and edit it through a multi-check editor.
+enum class SIM_ENUM(DisplayName = "Failure Flags") FailureFlags : std::uint32_t {
+    None                                                          = 0,
+    FanStall    SIM_ENUM_VALUE(DisplayName = "Fan Stall")         = 1u << 0,
+    OverTemp    SIM_ENUM_VALUE(DisplayName = "Over-temperature")  = 1u << 1,
+    OilPressure SIM_ENUM_VALUE(DisplayName = "Low Oil Pressure")  = 1u << 2,
 };
 
 /// Primary engine state component.
@@ -53,8 +66,9 @@ struct SIM_COMPONENT(Category = "Propulsion",
                  Step = 0.5, Units = "kN", ReadOnly)
     double thrust = 0.0;
 
+    /// Slider editor with a fixed precision (Slider needs Min and Max).
     SIM_PROPERTY(DisplayName = "Throttle Lever", Min = 0.0, Max = 1.0,
-                 Step = 0.01)
+                 Step = 0.01, Decimals = 3, Slider)
     double throttle = 0.0;
 
     /// Fixed-size array member (mirrored into Flecs as an array member and
@@ -69,17 +83,38 @@ struct SIM_COMPONENT(Category = "Propulsion",
     SIM_PROPERTY(DisplayName = "Igniter")
     IgniterMode igniter = IgniterMode::Off;
 
-    /// String property carrying path semantics for editors.
+    /// Bitmask enum edited as a set of checkboxes.
+    SIM_PROPERTY(DisplayName = "Active Failures", Flags)
+    FailureFlags failures = FailureFlags::None;
+
+    /// Optional value: absent until commanded. Editable + shows "(none)".
+    SIM_PROPERTY(DisplayName = "Trim Offset", Units = "%")
+    std::optional<double> trimOffset;
+
+    /// Color editor on a string ("#RRGGBB" / named color).
+    SIM_PROPERTY(DisplayName = "Cowl Tint", Color)
+    std::string cowlTint;
+
+    /// Multi-line text editor.
+    SIM_PROPERTY(DisplayName = "Maintenance Notes", Multiline)
+    std::string maintenanceNotes;
+
+    /// String property carrying path semantics for editors (open dialog).
     SIM_PROPERTY(FilePath, DisplayName = "Performance Deck",
                  Description = "Engine performance deck (.csv)")
     std::string performanceDeckPath;
+
+    /// Save-file path (save dialog).
+    SIM_PROPERTY(SaveFile, DisplayName = "Log Export",
+                 Description = "Where to write the engine log")
+    std::string logExportPath;
 
     SIM_PROPERTY(Transient, ReadOnly, Units = "kg/h")
     double fuelFlow = 0.0;
 };
 
 /// Fuel system component. Demonstrates deep nesting (component -> inner
-/// struct -> inner enum), arrays of user types, and directory-path metadata.
+/// struct -> inner enum), arrays of user types, maps, and pairs.
 struct SIM_COMPONENT(Category = "Fuel",
                      DisplayName = "Fuel System",
                      Policy = "Replicated")
@@ -105,16 +140,51 @@ struct SIM_COMPONENT(Category = "Fuel",
     SIM_PROPERTY(DisplayName = "Tanks")
     std::array<TankState, 3> tanks{};
 
+    /// Associative container: reflected by RTTR as a map (the editor expands
+    /// it into one row per key); no Flecs struct-member mapping.
+    SIM_PROPERTY(DisplayName = "Tank Capacities", Units = "kg")
+    std::map<std::string, double> tankCapacities;
+
+    /// std::pair: reflected as a two-row struct ("first"/"second").
+    SIM_PROPERTY(DisplayName = "Operating Range", Units = "kg")
+    std::pair<double, double> operatingRange;
+
     SIM_PROPERTY(DirectoryPath, DisplayName = "Fuel Model Directory",
                  Description = "Directory holding fuel density tables")
     std::string fuelModelDirectory;
 
     /// Dynamically sized container: registered with RTTR (variant sequential
-    /// view) but intentionally skipped in the Flecs struct description — the
-    /// generator documents that in its output.
+    /// view) but intentionally skipped in the Flecs struct description.
     SIM_PROPERTY(DisplayName = "Pump Duty Cycles", Min = 0.0, Max = 1.0,
                  ReadOnly)
     std::vector<float> pumpDutyCycles;
 };
+
+/// RegisterAll: reflect every public member without annotating each one. A
+/// member may still carry a SIM_PROPERTY to override its metadata.
+struct SIM_COMPONENT(Category = "Propulsion",
+                     DisplayName = "Bleed Air",
+                     RegisterAll)
+    BleedAir {
+    double pressure = 0.0;
+    double temperature = 0.0;
+    bool valveOpen = false;
+};
+
+/// A plain struct with NO SimMeta macros — standing in for a third-party or
+/// generated header you cannot edit. It is registered out-of-line below.
+struct Nacelle {
+    double dragCoefficient = 0.0;
+    double length = 0.0;
+    std::string material;
+};
+
+// Non-intrusive registration: reflect Nacelle (all public members) and attach
+// metadata to two of them, without touching its definition.
+SIMMETA_REGISTER(sim::propulsion::Nacelle,
+    Component(DisplayName = "Nacelle", Category = "Propulsion"),
+    Member(dragCoefficient, DisplayName = "Drag Coefficient",
+           Min = 0.0, Max = 2.0, Decimals = 3),
+    Member(material, DisplayName = "Material", Multiline));
 
 }  // namespace sim::propulsion

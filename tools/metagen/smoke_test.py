@@ -33,11 +33,37 @@ EXPECTED_SNIPPETS = [
     "registration::enumeration<sim::propulsion::IgniterMode>",
     "registration::enumeration<sim::propulsion::FuelSystem::TankState::Status>",
     'rttr::value("Continuous", sim::propulsion::IgniterMode::Continuous)',
-    'rttr::metadata("Min", 0.0)',
-    'rttr::metadata("Units", "kN")',
-    'rttr::metadata("FilePath", true)',
-    'rttr::metadata("Policy", "Replicated")',
     ".property(\"egtProbes\", &sim::propulsion::TurbofanEngine::egtProbes)",
+    # SimMeta domain keys are mapped to the property editor's rpe.* keys.
+    'rttr::metadata("rpe.min", 0.0)',
+    'rttr::metadata("rpe.units", "kN")',
+    'rttr::metadata("rpe.label", "Net Thrust")',
+    'rttr::metadata("rpe.readOnly", true)',
+    # Editor-selector flags / Editor tags collapse to a single rpe.editor.
+    'rttr::metadata("rpe.editor", "file")',
+    'rttr::metadata("rpe.editor", "savefile")',
+    'rttr::metadata("rpe.editor", "dir")',
+    'rttr::metadata("rpe.editor", "color")',
+    'rttr::metadata("rpe.editor", "slider")',
+    'rttr::metadata("rpe.editor", "text")',
+    # Bitmask enum property.
+    'rttr::metadata("rpe.flags", true)',
+    # Enumerator display metadata is flattened for the editor to read back.
+    'rttr::metadata("Continuous.DisplayName", "Continuous Relight")',
+    # Domain-only keys the editor ignores are emitted verbatim.
+    'rttr::metadata("Policy", "Replicated")',
+    'rttr::metadata("Transient", true)',
+    # Editor support for RTTR-invisible member shapes.
+    "rpe::registerPair<double, double>();",
+    "RPE_REGISTER_OPTIONAL(double);",
+    "RPE_REGISTER_FLAGS(sim::propulsion::FailureFlags);",
+    "#include <rpe/core/OptionalSupport.h>",
+    # Out-of-line registration of an un-annotated type.
+    "registration::class_<sim::propulsion::Nacelle>",
+    "out-of-line (SIMMETA_REGISTER)",
+    ".property(\"material\", &sim::propulsion::Nacelle::material)",
+    # RegisterAll reflects every public member without per-member annotations.
+    ".property(\"valveOpen\", &sim::propulsion::BleedAir::valveOpen)",
     # Flecs: registrar, safety check, members, arrays, enum constants.
     "bool RegisterFlecsTypes_TurbofanComponents(flecs::world& world)",
     "is_valid()",
@@ -45,8 +71,13 @@ EXPECTED_SNIPPETS = [
     "offsetof(sim::propulsion::TurbofanEngine, egtProbes)",
     "offsetof(sim::propulsion::FuelSystem, tanks)",
     'comp.constant("Continuous", sim::propulsion::IgniterMode::Continuous);',
-    # Dynamic containers are documented as skipped for Flecs.
+    # Layout safety: mirroring a polymorphic component is a compile error.
+    "static_assert(!std::is_polymorphic_v<sim::propulsion::TurbofanEngine>",
+    # Shapes with no Flecs mapping are documented in the output.
     "'pumpDutyCycles'",
+    "'trimOffset'",
+    "'operatingRange'",
+    "'tankCapacities'",
 ]
 
 ORDERING_PAIRS = [

@@ -60,6 +60,50 @@
 #define SIM_ENUM_VALUE(...) SIMMETA_DETAIL_ANNOTATE("enumerator", #__VA_ARGS__)
 
 // ---------------------------------------------------------------------------
+// Out-of-line (non-intrusive) registration.
+//
+// The four macros above decorate a declaration *in place*. Sometimes you
+// cannot touch the header that defines a type (a third-party or generated
+// header, or one shared by code that must not see the annotations). Reflection
+// with RTTR/Flecs is inherently non-intrusive — a type is registered without
+// modifying it — so SimMeta lets you drive that from a single companion macro
+// placed in *any* file the code generator processes (before, after, or beside
+// the type, as long as the type is visible/#included there):
+//
+//     #include <third_party/Light.hpp>          // NOT modified
+//
+//     SIMMETA_REGISTER(ext::Light,
+//         Component(DisplayName = "Light", Category = "Lighting"),
+//         Member(intensity, Min = 0.0, Max = 100.0, Editor = Slider, Units = "lx"),
+//         Member(color, Editor = Color));
+//
+//   * The first argument is the (qualified) type name.
+//   * `Component(...)` — optional — carries type-level metadata.
+//   * `Member(name, ...)` — optional, repeatable — attaches metadata to a
+//     named public member.
+//   * ALL public data members are registered; `Member(...)` entries only add
+//     metadata to the ones you name. With no `Member(...)` entries at all you
+//     get a plain "register everything with defaults".
+//
+// The generator resolves the named type from the already-parsed AST (the type
+// is complete because the header is included), so member types and layout are
+// always correct; the `static_assert` below turns a misspelled/incomplete type
+// name into a compile error rather than a silent skip.
+#if defined(SIMMETA_CODEGEN)
+#    define SIMMETA_DETAIL_CAT2(a, b) a##b
+#    define SIMMETA_DETAIL_CAT(a, b) SIMMETA_DETAIL_CAT2(a, b)
+#    define SIMMETA_REGISTER(...)                                              \
+        namespace simmeta {                                                   \
+        namespace detail {                                                    \
+        SIMMETA_DETAIL_ANNOTATE("register", #__VA_ARGS__)                      \
+        inline int SIMMETA_DETAIL_CAT(simmeta_register_L, __LINE__) = 0;       \
+        }                                                                     \
+        }
+#else
+#    define SIMMETA_REGISTER(...)
+#endif
+
+// ---------------------------------------------------------------------------
 // Access to the generated Flecs registrar.
 //
 // For every processed header <UnitName>.hpp the generator emits
